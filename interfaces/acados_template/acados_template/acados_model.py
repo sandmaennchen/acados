@@ -1239,7 +1239,7 @@ class AcadosModel():
         if N_x_history < 0 or N_u_history < 0:
             raise ValueError("N_x_history and N_u_history must be non-negative.")
         if N_x_history == 0 and N_u_history == 0:
-            return
+            return [], []
 
         if self.disc_dyn_expr is None:
             raise NotImplementedError("reformulate_with_history requires discrete dynamics. ")
@@ -1259,7 +1259,7 @@ class AcadosModel():
         n_u_hist = N_u_history * nu_h
         n_hist = n_x_hist + n_u_hist
         if n_hist == 0:
-            return
+            return [], []
 
         if isinstance(x_old, ca.SX):
             # SX: vertcat of symbols is still purely symbolic, no substitution needed
@@ -1271,12 +1271,7 @@ class AcadosModel():
             x_aug = ca.MX.sym("x_aug", nx + n_hist)
             x_cur = x_aug[0:nx]
             x_hist = x_aug[nx:]
-
-            symbol_names = {"x", "disc_dyn_expr"}
-            for name in symbol_names:
-                expr = getattr(self, name)
-                if isinstance(expr, ca.MX) and casadi_length(expr) > 0:
-                    self.__dict__[name] = ca.substitute(expr, x_old, x_cur)
+            self.substitute(x_old, x_cur)   # all expressions: dynamics, cost, constraints
 
         # history blocks
         x_blocks = [x_hist[i * nx_h:(i + 1) * nx_h] for i in range(N_x_history)]
@@ -1294,6 +1289,13 @@ class AcadosModel():
 
         self.x = x_aug
         self.disc_dyn_expr = ca.vertcat(self.disc_dyn_expr, *x_hist_next, *u_hist_next)
+
+        # continuous-time dynamics are not defined for the history states
+        # clear them to avoid clash with make consistent
+        self.f_expl_expr = []
+        self.f_impl_expr = []
+        self.xdot = []
+        self.f_expl_expr_with_cost = []
 
         # labels
         x_labels = getattr(self, "x_labels", None)
