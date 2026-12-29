@@ -58,7 +58,8 @@ latexify_plot()
 # ------------------------------------------------------------------------------------------------------------------
 N = 15                      # prediction horizon (intervals)
 EPISODE_LENGTH = 100        # closed-loop steps per episode
-EPISODES = [3]              # evaluation episodes (0..99 in the paper) to simulate
+EPISODES = list(range(100))            # evaluation episodes (0..99 in the paper) to simulate
+PLOT_EPISODES = [3]
 EVALUATION_SEED = 10        # seed of the evaluation episodes in the paper
 N_HORIZON_BINARY = 5        # binary constraints are enforced at stages 0..N_HORIZON_BINARY-1 (rest relaxed)
 
@@ -239,7 +240,7 @@ def create_solver(c: VehicleConfig) -> AcadosMixedIntegerOcpSolver:
     opts.N_horizon = N
     opts.tf = N * c.dt
     opts.integrator_type = "DISCRETE"
-    opts.nlp_solver_type = "SQP_WITH_FEASIBLE_QP"
+    opts.nlp_solver_type = "SQP"
     opts.hessian_approx = "EXACT"
     opts.qp_solver = "PARTIAL_CONDENSING_DAQP"
     opts.regularize_method = "PROJECT"
@@ -430,7 +431,8 @@ def run_episode(solver: AcadosMixedIntegerOcpSolver, plant: AcadosSimSolver, c: 
               f"max={times.max() * 1e3:.2f} ms")
 
     return dict(X=np.array(X), U=np.array(U), G=np.array(G), W=np.array(W), F=np.array(F), R=np.array(R),
-                x_ref=x_ref[:EPISODE_LENGTH + 1], status=np.array(status_list))
+                x_ref=x_ref[:EPISODE_LENGTH + 1], status=np.array(status_list),
+                preparation_times=np.array(preparation_times), feedback_times=np.array(feedback_times))
 
 
 def plot(c: VehicleConfig, res, title=""):
@@ -443,7 +445,7 @@ def plot(c: VehicleConfig, res, title=""):
     ax[0].plot(t_x, res["X"][:, 1], label="vehicle")
     ax[0].set_ylabel("v [m/s]")
     ax[0].legend()
-    ax[1].plot(t_x, res["X"][:, 0] - res[r"$x_{\mathrm{ref}}$"][:, 0])
+    ax[1].plot(t_x, res["X"][:, 0] - res[r"x_ref"][:, 0])
     ax[1].set_ylabel(r"$d - d_{\mathrm{ref}}$ [m]")
     ax[2].step(t, res["G"] + 1, where="post")
     ax[2].set_ylabel("gear")
@@ -464,19 +466,40 @@ def plot(c: VehicleConfig, res, title=""):
     fig.tight_layout()
 
 
+def plot_timings(results):
+    """Boxplots of the preparation and feedback times over all simulation steps of all episodes."""
+    times_ms = [1e3 * np.concatenate([res[key] for res in results]) for key in ("preparation_times", "feedback_times")]
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.boxplot(times_ms, widths=0.5)
+    ax.set_xticks([1, 2])
+    ax.set_xticklabels(["preparation", "feedback"])
+    ax.set_yscale("log")
+    ax.set_ylabel("computation time [ms]")
+    ax.set_title(f"{times_ms[0].size} simulation steps, {len(results)} episode(s)")
+    ax.grid(axis="y", alpha=0.3)
+    fig.tight_layout()
+
+
 def main():
     c = VehicleConfig()
     solver = create_solver(c)
     plant = create_plant(c)
     seeds = list(map(int, np.random.SeedSequence(EVALUATION_SEED).generate_state(max(EPISODES) + 1)))
 
+    results = []
     for episode in EPISODES:
         print(f"\n--- episode {episode} ---")
         res = run_episode(solver, plant, c, seeds[episode])
         print(f"\nepisode {episode}: cost {res['R'].sum():.2f}, fuel {res['F'].sum():.2f} g, "
               f"gear shifts {int(np.count_nonzero(np.diff(res['G'])))}, "
               f"QP/NLP failures {int(np.sum(res['status'] != 0))}/{EPISODE_LENGTH}")
-        plot(c, res, title=f"episode {episode}")
+
+        if episode in PLOT_EPISODES:
+            plot(c, res, title=f"episode {episode}")
+
+        results.append(res)
+    plot_timings(results)
     plt.show()
 
 
