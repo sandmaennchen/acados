@@ -70,6 +70,13 @@ SLACK_PENALTY_L2 = 1e1
 # fuel-rate coefficients [g/s]: p0 + p1 w_e + p2 w_e T_e, w_e in rpm and T_e in Nm
 FUEL_COEFFICIENTS = (0.04918, 0.001897, 4.5232e-5)
 
+# layout of the states x = [d, v, T_e_prev, g_prev] and controls u = [T_e, F_b, g], see create_model
+X_VEHICLE = slice(0, 2)
+X_T_E_PREV = 2
+X_GEAR_PREV = slice(3, None)
+U_T_E = 0
+U_GEAR = slice(2, None)
+
 
 @dataclass(frozen=True)
 class VehicleConfig:
@@ -148,7 +155,7 @@ def fuel_rate(T_e, w_e):
     return p0 + p1 * w_e + p2 * w_e * T_e
 
 
-def create_model(c: VehicleConfig, name="vehicle_gears") -> AcadosModel:
+def create_model(c: VehicleConfig) -> AcadosModel:
     ng = c.n_gears
     d, v, T_prev = ca.SX.sym("d"), ca.SX.sym("v"), ca.SX.sym("T_e_prev")
     g_prev = ca.SX.sym("g_prev", ng)
@@ -163,7 +170,7 @@ def create_model(c: VehicleConfig, name="vehicle_gears") -> AcadosModel:
     w_e_next = engine_speed(v_next, n)          # engine speed at the end of the interval, still in gear g_k
 
     model = AcadosModel()
-    model.name = name
+    model.name = "vehicle_gears"
     model.x = ca.vertcat(d, v, T_prev, g_prev)
     model.u = ca.vertcat(T_e, F_b, gear)
     model.p = p
@@ -188,9 +195,9 @@ def create_model(c: VehicleConfig, name="vehicle_gears") -> AcadosModel:
 # ------------------------------------------------------------------------------------------------------------------
 def create_solver(c: VehicleConfig) -> AcadosMixedIntegerOcpSolver:
     ng = c.n_gears
-    nx, nu = 3 + ng, 2 + ng
     ocp = AcadosOcp()
     ocp.model = create_model(c)
+    nx, nu = ocp.model.x.rows(), ocp.model.u.rows()
     ocp.parameter_values = np.zeros(2)
 
     ocp.cost.cost_type = ocp.cost.cost_type_0 = ocp.cost.cost_type_e = "EXTERNAL"
@@ -199,18 +206,18 @@ def create_solver(c: VehicleConfig) -> AcadosMixedIntegerOcpSolver:
     ocp.constraints.idxbu = np.arange(nu)
     ocp.constraints.lbu = np.r_[c.T_e_idle, 0.0, np.zeros(ng)]
     ocp.constraints.ubu = np.r_[c.T_e_max, c.F_b_max, np.ones(ng)]
-    ocp.constraints.idxbinu = np.arange(2, nu)
+    ocp.constraints.idxbinu = np.arange(nu)[U_GEAR]
     ocp.constraints.x0 = np.zeros(nx)
 
     # linear path constraints: sum(g) = 1, |T_e - T_e_prev| <= dT_e_max dt, g - A g_prev <= 0
     C, D = np.zeros((2 + ng, nx)), np.zeros((2 + ng, nu))
     lg, ug = np.zeros(2 + ng), np.zeros(2 + ng)
-    D[0, 2:] = 1.0
+    D[0, U_GEAR] = 1.0
     lg[0] = ug[0] = 1.0
-    C[1, 2], D[1, 0] = -1.0, 1.0
+    C[1, X_T_E_PREV], D[1, U_T_E] = -1.0, 1.0
     lg[1], ug[1] = -c.dT_e_max * c.dt, c.dT_e_max * c.dt
-    C[2:, 3:] = -c.shift_matrix()
-    D[2:, 2:] = np.eye(ng)
+    C[2:, X_GEAR_PREV] = -c.shift_matrix()
+    D[2:, U_GEAR] = np.eye(ng)
     lg[2:], ug[2:] = -ACADOS_INFTY, 0.0
     ocp.constraints.C, ocp.constraints.D, ocp.constraints.lg, ocp.constraints.ug = C, D, lg, ug
 
@@ -223,10 +230,9 @@ def create_solver(c: VehicleConfig) -> AcadosMixedIntegerOcpSolver:
     if SOFT_NONLINEAR_CONSTRAINTS:
         ns = lh.size
         ocp.constraints.idxsh = ocp.constraints.idxsh_0 = np.arange(ns)
-        for suffix in ("", "_0"):
-            for field, weight in (("zl", SLACK_PENALTY_L1), ("zu", SLACK_PENALTY_L1),
-                                  ("Zl", SLACK_PENALTY_L2), ("Zu", SLACK_PENALTY_L2)):
-                setattr(ocp.cost, f"{field}{suffix}", np.full(ns, weight))
+        cost = ocp.cost
+        cost.zl = cost.zu = cost.zl_0 = cost.zu_0 = np.full(ns, SLACK_PENALTY_L1)
+        cost.Zl = cost.Zu = cost.Zl_0 = cost.Zu_0 = np.full(ns, SLACK_PENALTY_L2)
 
     # solver options
     opts = ocp.solver_options
@@ -235,8 +241,8 @@ def create_solver(c: VehicleConfig) -> AcadosMixedIntegerOcpSolver:
     opts.integrator_type = "DISCRETE"
     opts.nlp_solver_type = "SQP_WITH_FEASIBLE_QP"
     opts.hessian_approx = "EXACT"
-    opts.qp_solver = "PARTIAL_CONDENSING_DAQP"     # required for binary inputs
-    opts.regularize_method = "PROJECT"              # the fuel cost and the bilinear dynamics are nonconvex
+    opts.qp_solver = "PARTIAL_CONDENSING_DAQP"
+    opts.regularize_method = "PROJECT"
     opts.reg_adaptive_eps = True
     opts.cost_scaling = np.ones(N + 1)
     opts.nlp_solver_max_iter = 100
@@ -248,14 +254,14 @@ def create_solver(c: VehicleConfig) -> AcadosMixedIntegerOcpSolver:
     opts.qp_solver_rel_subopt = 1e-5
     opts.qp_solver_abs_subopt = 1e-3
 
-    ocp.code_gen_options.code_export_directory = "codegen_vehicle_gears"
-
     solver = AcadosMixedIntegerOcpSolver(ocp, N_horizon_binary=N_HORIZON_BINARY)
 
     # the engine speed at the end of the last interval is not constrained in the original formulation
     last = solver.stage_index(N - 1)
-    solver.constraints_set(last, "lh", np.array([c.w_e_idle, -ACADOS_INFTY, -c.a_max * c.dt]))
-    solver.constraints_set(last, "uh", np.array([c.w_e_max, ACADOS_INFTY, c.a_max * c.dt]))
+    lh_last, uh_last = lh.copy(), uh.copy()
+    lh_last[1], uh_last[1] = -ACADOS_INFTY, ACADOS_INFTY
+    solver.constraints_set(last, "lh", lh_last)
+    solver.constraints_set(last, "uh", uh_last)
     return solver
 
 
@@ -284,8 +290,8 @@ def create_plant(c: VehicleConfig) -> AcadosSimSolver:
 
 
 class Vehicle:
-    """Plant: position and velocity integrated with RK4. Returns the fuel consumed over the step, evaluated at the
-    start of the interval as in the MPC cost."""
+    """Plant: position and velocity integrated with RK4. A step returns the fuel consumed, evaluated at the start of
+    the interval as in the MPC cost, and the engine speed."""
 
     def __init__(self, c: VehicleConfig, integrator: AcadosSimSolver, d0: float, v0: float):
         self.c = c
@@ -298,15 +304,15 @@ class Vehicle:
         w_e = engine_speed(self.x[1], n)
         fuel = fuel_rate(T_e, max(w_e, c.w_e_idle)) * c.dt
         self.x = self.integrator.simulate(x=self.x, u=np.array([T_e, F_b]), p=np.array([n]))
-        return self.x, fuel, w_e
+        return fuel, w_e
 
 
 def episode_scenario(c: VehicleConfig, seed: int, length: int):
     """
-    Initial state and reference of one evaluation episode, generated as in the original code (trajectory type 2,
+    Initial velocity and reference of one evaluation episode, generated as in the original code (trajectory type 2,
     gymnasium-style generator): random initial speed, reference with five segments of constant acceleration.
     """
-    rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence(seed)))
+    rng = np.random.default_rng(seed)
     v0 = rng.uniform(c.v_min + 5, c.v_max - 5)
 
     n_segments = 5
@@ -319,7 +325,7 @@ def episode_scenario(c: VehicleConfig, seed: int, length: int):
         for k in range(change_points[idx], change_points[idx + 1]):
             v = np.clip(v + slopes[idx], 5, 28)
             x_ref[k + 1] = [x_ref[k, 0] + c.dt * v, v]
-    return np.array([0.0, v0]), x_ref
+    return v0, x_ref
 
 
 def initial_gear(c: VehicleConfig, v: float) -> int:
@@ -339,17 +345,17 @@ def one_hot(c: VehicleConfig, gear: int):
 # ------------------------------------------------------------------------------------------------------------------
 # Closed loop
 # ------------------------------------------------------------------------------------------------------------------
-def nominal_guess(c: VehicleConfig, x0):
+def nominal_guess(plant: AcadosSimSolver, c: VehicleConfig, x0):
     """Hold the initial speed in the initial gear (cruise torque, no braking) as initial guess."""
-    gear = int(np.argmax(x0[3:]))
+    gear = int(np.argmax(x0[X_GEAR_PREV]))
     v = x0[1]
     T_e = np.clip((c.C_wind * v**2 + c.m * c.g * (c.mu * np.cos(c.alpha) + np.sin(c.alpha))) / c.ratio(gear),
                   c.T_e_idle, c.T_e_max)
     u = np.r_[T_e, 0.0, one_hot(c, gear)]
-    rk4 = rk4_map(c)
     xs, x = [x0], x0
     for _ in range(N):
-        x = np.r_[np.asarray(rk4(x[:2], [T_e, 0.0, c.ratio(gear)])).ravel(), T_e, one_hot(c, gear)]
+        x_vehicle = plant.simulate(x=x[X_VEHICLE], u=np.array([T_e, 0.0]), p=np.array([c.ratio(gear)]))
+        x = np.r_[x_vehicle, T_e, one_hot(c, gear)]
         xs.append(x)
     return np.array(xs), np.tile(u, (N, 1))
 
@@ -357,56 +363,51 @@ def nominal_guess(c: VehicleConfig, x0):
 def snap_gears(solver: AcadosMixedIntegerOcpSolver, c: VehicleConfig, n_stages: int):
     """Round the gears of the current u trajectory to one-hot vectors at the stages 0..n_stages-1. After a failed
     MIQP, the binaries can be off by the QP tolerance, and fixing them requires exact values."""
-    for stage in range(n_stages):
-        u = solver.get(stage, "u")
-        u[2:] = one_hot(c, int(np.argmax(u[2:])))
-        solver.set(stage, "u", u)
+    us = solver.get_flat("u").reshape(N, -1)
+    us[:n_stages, U_GEAR] = np.eye(c.n_gears)[np.argmax(us[:n_stages, U_GEAR], axis=1)]
+    solver.set_flat("u", us)
 
 
 def run_episode(solver: AcadosMixedIntegerOcpSolver, plant: AcadosSimSolver, c: VehicleConfig, seed: int):
-    vehicle_x0, x_ref = episode_scenario(c, seed, EPISODE_LENGTH + N + 1)
-    vehicle = Vehicle(c, plant, *vehicle_x0)
-    gear = initial_gear(c, vehicle_x0[1])
-    T_e_prev = c.T_e_idle
+    v0, x_ref = episode_scenario(c, seed, EPISODE_LENGTH + N + 1)
+    vehicle = Vehicle(c, plant, 0.0, v0)
+    gear = initial_gear(c, v0)
 
-    X, U, G, W, F, R, status_list, preparation_status = [vehicle.x], [], [], [], [], [], [], []
-    x = np.r_[vehicle.x, T_e_prev, one_hot(c, gear)]
+    X, U, G, W, F, R, status_list = [vehicle.x], [], [], [], [], [], []
+    x = np.r_[vehicle.x, c.T_e_idle, one_hot(c, gear)]
 
-    xs, us = nominal_guess(c, x)
+    xs, us = nominal_guess(plant, c, x)
     solver.reset()
-    solver.set_flat("x", xs.flatten())
-    solver.set_flat("u", us.flatten())
-    x_predicted = x
+    solver.set_flat("x", xs)
+    solver.set_flat("u", us)
     preparation_times, feedback_times = [], []
     Q = np.diag(c.Q)
 
     for k in range(EPISODE_LENGTH):
-        for j in range(N + 1):
-            solver.set(solver.stage_index(j), "p", x_ref[k + j])
+        solver.set_flat("p", x_ref[k:k + N + 1])
 
-        # Preparation phase: solve the NLP with the binaries of the shifted solution fixed, at the predicted state
+        # Preparation phase: solve the NLP with the binaries of the shifted solution fixed, at the predicted
+        # state, i.e. the initial state of the shifted solution
         phase_start = perf_counter()
         n_fixed = N_HORIZON_BINARY - 1 if k > 0 else N_HORIZON_BINARY
         snap_gears(solver, c, n_fixed)
-        solver.solve_for_x0_fixed_binaries(x_predicted, fail_on_nonzero_status=False, print_stats_on_failure=False,
-                                           N_horizon_binary=n_fixed)
+        solver.solve_for_x0_fixed_binaries(solver.get(0, "x"), fail_on_nonzero_status=False,
+                                           print_stats_on_failure=False, N_horizon_binary=n_fixed)
         preparation_times.append(perf_counter() - phase_start)
-        preparation_status.append(solver.status)
 
         # Feedback phase: set the measured state and solve one MIQP
         phase_start = perf_counter()
-        u0 = solver.solve_for_x0(x, fail_on_nonzero_status=False, print_stats_on_failure=False,
-                                 N_horizon_binary=N_HORIZON_BINARY)
+        u0 = solver.solve_for_x0(x, fail_on_nonzero_status=False, print_stats_on_failure=False)
         feedback_times.append(perf_counter() - phase_start)
         status = solver.status
         status_list.append(status)
 
         T_e, F_b = u0[0], u0[1]
-        gear = int(np.argmax(u0[2:]))
+        gear = int(np.argmax(u0[U_GEAR]))
 
         error = vehicle.x - x_ref[k]
         stage_cost = c.tracking_weight * error @ Q @ error
-        _, fuel, w_e = vehicle.step(T_e, F_b, gear)
+        fuel, w_e = vehicle.step(T_e, F_b, gear)
 
         x = np.r_[vehicle.x, T_e, one_hot(c, gear)]
         X.append(vehicle.x)
@@ -417,7 +418,6 @@ def run_episode(solver: AcadosMixedIntegerOcpSolver, plant: AcadosSimSolver, c: 
         R.append(stage_cost + fuel)
 
         solver.shift_solution()
-        x_predicted = solver.get(0, "x")  # after the shift, the predicted state is the initial state
 
         print(f"k={k:3d}  status={status}  gear={gear + 1}  T_e={T_e:6.1f}  F_b={F_b:7.1f}  "
               f"v={X[-2][1]:5.2f} (ref {x_ref[k, 1]:5.2f})  w_e={w_e:6.0f}  fuel={fuel:5.2f}")
@@ -430,8 +430,7 @@ def run_episode(solver: AcadosMixedIntegerOcpSolver, plant: AcadosSimSolver, c: 
               f"max={times.max() * 1e3:.2f} ms")
 
     return dict(X=np.array(X), U=np.array(U), G=np.array(G), W=np.array(W), F=np.array(F), R=np.array(R),
-                x_ref=x_ref[:EPISODE_LENGTH + 1], status=np.array(status_list),
-                preparation_status=np.array(preparation_status))
+                x_ref=x_ref[:EPISODE_LENGTH + 1], status=np.array(status_list))
 
 
 def plot(c: VehicleConfig, res, title=""):
@@ -444,8 +443,8 @@ def plot(c: VehicleConfig, res, title=""):
     ax[0].plot(t_x, res["X"][:, 1], label="vehicle")
     ax[0].set_ylabel("v [m/s]")
     ax[0].legend()
-    ax[1].plot(t_x, res["X"][:, 0] - res["x_ref"][:, 0])
-    ax[1].set_ylabel("$d - d_{ref}$ [m]")
+    ax[1].plot(t_x, res["X"][:, 0] - res[r"$x_{\mathrm{ref}}$"][:, 0])
+    ax[1].set_ylabel(r"$d - d_{\mathrm{ref}}$ [m]")
     ax[2].step(t, res["G"] + 1, where="post")
     ax[2].set_ylabel("gear")
     ax[2].set_yticks(range(1, c.n_gears + 1))
@@ -454,6 +453,7 @@ def plot(c: VehicleConfig, res, title=""):
     ax[3].set_ylabel("inputs")
     ax[3].legend()
     ax[4].plot(t, res["W"])
+
     for bound in (c.w_e_idle, c.w_e_max):
         ax[4].axhline(bound, color="k", linestyle=":")
     ax[4].set_ylabel("$w_e$ [rpm]")
